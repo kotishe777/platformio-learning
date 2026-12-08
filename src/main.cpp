@@ -1,30 +1,45 @@
 /*
- * Module 4.3 hometask — I2C clock: DS1307 RTC + SSD1306 OLED 128x64 + optional DS18B20
- * Board: ESP32-S3 DevKitC-1 N16R8, framework Arduino, one I2C bus at 100 kHz (DS1307 maximum)
- * I2C: GPIO8 = SDA, GPIO9 = SCL; OLED 0x3C on 3V3; HW-111 (DS1307, 0x68) on a separate 5V supply
- * HW-111 pulls SDA/SCL to 5V via 3.3k: 2x10k in parallel from each line to GND give about 3.1V
- * DS18B20: DQ = GPIO4, 2x10k in parallel to 3V3; without the sensor the clock still works
- * Screen: date "Sat 14.02.2026", bold HH:MM + regular :SS, temperature, seconds progress bar
- * Set the clock: type "2026-02-14 15:33:59" in the Serial Monitor and press Enter
+ * Module 4.4 hometask — SPI BME280 added to the I2C clock (DS1307 + SSD1306)
+ * Board: ESP32-S3 DevKitC-1 N16R8, framework Arduino, no delay(): millis() timers only
+ * I2C 100 kHz: GPIO8 = SDA, GPIO9 = SCL; OLED 0x3C on 3V3; DS1307 0x68 on a separate 5V supply
+ * SPI (FSPI IO_MUX pins), Mode 0, 1 MHz: GPIO12 = SCK, GPIO11 = MOSI, GPIO13 = MISO, GPIO10 = CS
+ * BME280 (GY-BME280, 3V3 only): SCL->SCK, SDA->MOSI, SDO->MISO, CSB->CS; chip ID 0xD0 = 0x60
+ * Screen: date, time, T / RH / P from BME280 (updated every second), seconds progress bar
+ * Every value on the screen is duplicated once a second with ESP_LOGx (CORE_DEBUG_LEVEL=3)
+ * Clock: if the RTC is not set, compile time is written once; or type "2026-02-14 15:33:59" + Enter
  */
+#include <Adafruit_BME280.h>
 #include <Arduino.h>
-#include <DallasTemperature.h>
-#include <OneWire.h>
+#include <SPI.h>
 #include <U8g2lib.h>
 #include <Wire.h>
 
 // All settings in one place
 struct Config {
-  static constexpr uint8_t  sdaPin         = 8;
-  static constexpr uint8_t  sclPin         = 9;
-  static constexpr uint8_t  oneWirePin     = 4;
-  static constexpr uint32_t i2cHz          = 100000;  // DS1307 supports only 100 kHz
-  static constexpr uint8_t  oledAddress    = 0x3C;    // 7-bit address
-  static constexpr uint8_t  rtcAddress     = 0x68;    // 7-bit address
-  static constexpr uint32_t rtcPollMs      = 200;     // read the RTC 5 times a second
-  static constexpr uint32_t temperatureMs  = 10000;   // measure every 10 s: less self-heating
-  static constexpr uint32_t serialWaitMs   = 3000;    // give the monitor time to open
+  static constexpr uint8_t  sdaPin       = 8;
+  static constexpr uint8_t  sclPin       = 9;
+  static constexpr uint8_t  spiSckPin    = 12;       // FSPI default pins on ESP32-S3
+  static constexpr uint8_t  spiMosiPin   = 11;
+  static constexpr uint8_t  spiMisoPin   = 13;
+  static constexpr uint8_t  bmeCsPin     = 10;
+  static constexpr uint32_t spiHz        = 1000000;  // 1 MHz: safe on a breadboard
+  static constexpr uint32_t i2cHz        = 100000;   // DS1307 supports only 100 kHz
+  static constexpr uint8_t  oledAddress  = 0x3C;     // 7-bit address
+  static constexpr uint8_t  rtcAddress   = 0x68;     // 7-bit address
+  static constexpr uint32_t rtcPollMs    = 200;      // read the RTC 5 times a second
+  static constexpr uint32_t bmePollMs    = 1000;     // task: at least once a second
+  static constexpr uint32_t serialWaitMs = 3000;     // give the monitor time to open
 };
+
+// BME280 registers and expected values (datasheet, section 5.4)
+struct Bme280Reg {
+  static constexpr uint8_t chipId     = 0xD0;
+  static constexpr uint8_t bme280Id   = 0x60;
+  static constexpr uint8_t bmp280Id   = 0x58;  // look-alike without humidity
+  static constexpr uint8_t spiReadBit = 0x80;  // in SPI, bit 7 = 1 means "read"
+};
+
+static const char* TAG = "HW4.4";  // tag shown in every log line
 
 // Date and time in normal decimal numbers (not BCD)
 struct DateTime {
@@ -36,20 +51,31 @@ struct DateTime {
   uint8_t  second;
 };
 
+// One BME280 measurement; NAN means "no data"
+struct Weather {
+  float temperatureC = NAN;
+  float humidity     = NAN;
+  float pressureHpa  = NAN;
+};
+
 // NotSet = the chip answers, but its oscillator is stopped or the date makes no sense
 enum class RtcStatus : uint8_t { Ok, NoAnswer, NotSet };
 
+// What answered on the BME280 chip select line
+enum class BmeStatus : uint8_t { Ok, NotFound, Bmp280 };
+
 // Full-buffer U8g2 driver: draw into RAM first, then send the whole picture at once
 U8G2_SSD1306_128X64_NONAME_F_HW_I2C display(U8G2_R0, U8X8_PIN_NONE, Config::sclPin, Config::sdaPin);
-OneWire           oneWire(Config::oneWirePin);
-DallasTemperature temperatureSensor(&oneWire);
+Adafruit_BME280 bme(Config::bmeCsPin, &SPI);  // SPI constructor: only CS is given
 
-bool      displayReady      = false;
-float     temperatureC      = DEVICE_DISCONNECTED_C;  // -127 means "no sensor"
-uint32_t  lastRtcPollMs     = 0;
-uint32_t  lastTemperatureMs = 0;
-RtcStatus shownStatus       = RtcStatus::Ok;
-int       shownSecond       = -1;  // -1 forces the first redraw
+bool      displayReady   = false;
+BmeStatus bmeStatus      = BmeStatus::NotFound;
+Weather   weather;
+uint32_t  lastRtcPollMs  = 0;
+uint32_t  lastBmePollMs  = 0;
+bool      weatherChanged = true;  // new BME280 data -> redraw even if the second is the same
+RtcStatus shownStatus    = RtcStatus::Ok;
+int       shownSecond    = -1;    // -1 forces the first redraw
 
 // ---------- Helpers ----------
 
@@ -80,13 +106,13 @@ uint8_t dayOfWeek(const DateTime& t) {
   return (year + year / 4 - year / 100 + year / 400 + shift[t.month - 1] + t.day) % 7;
 }
 
-// True if a device answers ACK at this address
+// True if a device answers ACK at this I2C address
 bool isPresent(uint8_t address) {
   Wire.beginTransmission(address);
   return Wire.endTransmission() == 0;
 }
 
-// ---------- DS1307: direct register access ----------
+// ---------- DS1307: direct register access over I2C ----------
 
 // Write-Then-Read: send register address 0x00, repeated START, then burst-read 7 registers
 RtcStatus readTime(DateTime& t) {
@@ -134,6 +160,88 @@ bool writeTime(const DateTime& t) {
   return Wire.endTransmission() == 0;
 }
 
+// __DATE__ = "Dec  8 2026", __TIME__ = "21:59:07": the moment this file was compiled
+DateTime compileTime() {
+  static constexpr const char* months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+  char     name[4] = {};
+  unsigned day = 0, year = 0, hour = 0, minute = 0, second = 0;
+  sscanf(__DATE__, "%3s %u %u", name, &day, &year);
+  sscanf(__TIME__, "%u:%u:%u", &hour, &minute, &second);
+
+  const char*   found = strstr(months, name);
+  const uint8_t month = found != nullptr ? (found - months) / 3 + 1 : 0;
+  return {static_cast<uint16_t>(year), month,                       static_cast<uint8_t>(day),
+          static_cast<uint8_t>(hour),  static_cast<uint8_t>(minute), static_cast<uint8_t>(second)};
+}
+
+// Writes the compile time only when the RTC is not set, so restarts do not reset the clock
+void setClockFromCompileTimeIfNeeded() {
+  DateTime now{};
+  if (readTime(now) != RtcStatus::NotSet) {
+    return;
+  }
+  const DateTime built = compileTime();
+  if (!isValid(built)) {
+    ESP_LOGE(TAG, "Cannot parse compile time: %s %s", __DATE__, __TIME__);
+    return;
+  }
+  if (writeTime(built)) {
+    ESP_LOGW(TAG, "RTC was not set: loaded compile time %s %s", __DATE__, __TIME__);
+  } else {
+    ESP_LOGE(TAG, "RTC write error");
+  }
+}
+
+// ---------- BME280 over SPI ----------
+
+// Raw SPI read of one register, exactly as in the lecture:
+// CS LOW -> send address with the read bit -> send dummy 0x00 and catch the answer -> CS HIGH
+uint8_t readBmeRegister(uint8_t reg) {
+  SPI.beginTransaction(SPISettings(Config::spiHz, MSBFIRST, SPI_MODE0));
+  digitalWrite(Config::bmeCsPin, LOW);
+  SPI.transfer(reg | Bme280Reg::spiReadBit);  // the byte received here is ignored
+  const uint8_t value = SPI.transfer(0x00);   // 8 more clocks: the sensor answers on MISO
+  digitalWrite(Config::bmeCsPin, HIGH);
+  SPI.endTransaction();
+  return value;
+}
+
+// Checks the chip ID by hand, then lets the library load calibration and start measuring
+void initBme() {
+  pinMode(Config::bmeCsPin, OUTPUT);
+  digitalWrite(Config::bmeCsPin, HIGH);  // HIGH = sensor ignores the bus
+  SPI.begin(Config::spiSckPin, Config::spiMisoPin, Config::spiMosiPin, -1);
+
+  const uint8_t id = readBmeRegister(Bme280Reg::chipId);
+  ESP_LOGI(TAG, "SPI chip ID (reg 0x%02X) = 0x%02X", Bme280Reg::chipId, id);
+
+  if (id == Bme280Reg::bmp280Id) {
+    bmeStatus = BmeStatus::Bmp280;
+    ESP_LOGW(TAG, "This is a BMP280: it has no humidity sensor");
+  } else if (id == Bme280Reg::bme280Id && bme.begin()) {
+    bmeStatus = BmeStatus::Ok;
+    ESP_LOGI(TAG, "BME280 ready (SPI Mode 0, %lu Hz)", static_cast<unsigned long>(Config::spiHz));
+  } else {
+    bmeStatus = BmeStatus::NotFound;
+    ESP_LOGE(TAG, "BME280 not found: check 3V3, GND, SCK, MOSI, MISO, CS");
+  }
+}
+
+// Reads all three values; called once a second
+void updateBme(uint32_t now) {
+  if (now - lastBmePollMs < Config::bmePollMs) {
+    return;
+  }
+  lastBmePollMs = now;
+  if (bmeStatus != BmeStatus::Ok) {
+    return;
+  }
+  weather.temperatureC = bme.readTemperature();
+  weather.humidity     = bme.readHumidity();
+  weather.pressureHpa  = bme.readPressure() / 100.0F;  // the library returns Pa
+  weatherChanged = true;
+}
+
 // ---------- Initialization ----------
 
 void initDisplay() {
@@ -143,26 +251,38 @@ void initDisplay() {
     display.setBusClock(Config::i2cHz);
     display.begin();
   }
-  Serial.printf("OLED   0x%02X: %s\n", Config::oledAddress, displayReady ? "OK" : "NOT FOUND");
+  ESP_LOGI(TAG, "OLED   0x%02X: %s", Config::oledAddress, displayReady ? "OK" : "NOT FOUND");
 }
 
 void initRtc() {
-  Serial.printf("DS1307 0x%02X: %s\n", Config::rtcAddress,
-                isPresent(Config::rtcAddress) ? "OK" : "NOT FOUND");
-}
-
-void initTemperature() {
-  temperatureSensor.begin();
-  temperatureSensor.setWaitForConversion(false);  // do not block for 750 ms
-  temperatureSensor.requestTemperatures();
-  lastTemperatureMs = millis();
-  Serial.printf("DS18B20 sensors: %u\n", temperatureSensor.getDeviceCount());
+  const bool found = isPresent(Config::rtcAddress);
+  ESP_LOGI(TAG, "DS1307 0x%02X: %s", Config::rtcAddress, found ? "OK" : "NOT FOUND");
 }
 
 // ---------- Display ----------
 
 void drawCentered(const char* text, uint8_t y) {
   display.drawStr((display.getDisplayWidth() - display.getStrWidth(text)) / 2, y, text);
+}
+
+// Two lines under the clock: "T:25.0°C  RH:33%" and "P:993.5 hPa"
+void drawWeather() {
+  char text[32];
+  display.setFont(u8g2_font_helvR08_tf);
+
+  if (bmeStatus != BmeStatus::Ok) {
+    drawCentered(bmeStatus == BmeStatus::Bmp280 ? "BMP280: no humidity" : "BME280 not found", 40);
+    return;
+  }
+  if (isnan(weather.temperatureC)) {
+    drawCentered("BME280: measuring...", 40);
+    return;
+  }
+  // \xb0 is the degree sign in the _tf fonts
+  snprintf(text, sizeof(text), "T:%.1f\xb0" "C  RH:%.0f%%", weather.temperatureC, weather.humidity);
+  drawCentered(text, 40);
+  snprintf(text, sizeof(text), "P:%.1f hPa", weather.pressureHpa);
+  drawCentered(text, 51);
 }
 
 void drawClock(const DateTime& t) {
@@ -172,30 +292,23 @@ void drawClock(const DateTime& t) {
   // Date: EEE DD.MM.YYYY
   display.setFont(u8g2_font_helvR08_tf);
   snprintf(text, sizeof(text), "%s %02u.%02u.%04u", dayNames[dayOfWeek(t)], t.day, t.month, t.year);
-  drawCentered(text, 9);
+  drawCentered(text, 8);
 
-  // Time: HH:MM in a bold font, :SS in a regular one
+  // Time: HH:MM in a bold font, :SS in a regular one (smaller than in 4.3 to free two lines)
   char seconds[8];
   snprintf(text, sizeof(text), "%02u:%02u", t.hour, t.minute);
   snprintf(seconds, sizeof(seconds), ":%02u", t.second);
-  display.setFont(u8g2_font_helvB24_tn);
+  display.setFont(u8g2_font_helvB18_tn);
   const int boldWidth = display.getStrWidth(text);
-  display.setFont(u8g2_font_helvR14_tn);
+  display.setFont(u8g2_font_helvR10_tn);
   const int x = (display.getDisplayWidth() - boldWidth - display.getStrWidth(seconds)) / 2;
-  display.drawStr(x + boldWidth, 39, seconds);
-  display.setFont(u8g2_font_helvB24_tn);
-  display.drawStr(x, 39, text);
-
-  // Temperature under the time, only when the sensor answers (\xb0 is the degree sign)
-  if (temperatureC != DEVICE_DISCONNECTED_C) {
-    display.setFont(u8g2_font_helvR08_tf);
-    snprintf(text, sizeof(text), "%.1f \xb0" "C", temperatureC);
-    drawCentered(text, 52);
-  }
+  display.drawStr(x + boldWidth, 29, seconds);
+  display.setFont(u8g2_font_helvB18_tn);
+  display.drawStr(x, 29, text);
 
   // Seconds progress bar: 0 px at :00, full at :59
-  display.drawFrame(3, 57, 122, 7);
-  display.drawBox(5, 59, t.second * 2, 3);
+  display.drawFrame(3, 56, 122, 7);
+  display.drawBox(5, 58, t.second * 2, 3);
 }
 
 void updateDisplay(RtcStatus status, const DateTime& t) {
@@ -207,39 +320,35 @@ void updateDisplay(RtcStatus status, const DateTime& t) {
     drawClock(t);
   } else {
     display.setFont(u8g2_font_helvR08_tf);
-    drawCentered(status == RtcStatus::NoAnswer ? "DS1307 not found" : "Clock is not set", 28);
-    drawCentered(status == RtcStatus::NoAnswer ? "check 5V, GND, SDA, SCL" : "use Serial Monitor", 44);
+    drawCentered(status == RtcStatus::NoAnswer ? "DS1307 not found" : "Clock is not set", 12);
+    drawCentered(status == RtcStatus::NoAnswer ? "check 5V, GND, SDA, SCL" : "use Serial Monitor", 26);
   }
+  drawWeather();  // weather lines are shown even when the clock has a problem
   display.sendBuffer();
+}
+
+// ---------- Logging: the same values as on the screen ----------
+
+void logScreen(RtcStatus status, const DateTime& t) {
+  char clock[24];
+  if (status == RtcStatus::Ok) {
+    snprintf(clock, sizeof(clock), "%02u.%02u.%04u %02u:%02u:%02u", t.day, t.month, t.year, t.hour,
+             t.minute, t.second);
+  } else {
+    snprintf(clock, sizeof(clock), "%s", status == RtcStatus::NoAnswer ? "RTC: no answer" : "RTC: not set");
+  }
+
+  if (bmeStatus == BmeStatus::Ok && !isnan(weather.temperatureC)) {
+    ESP_LOGI(TAG, "%s | T: %.1f C  RH: %.0f %%  P: %.1f hPa", clock, weather.temperatureC,
+             weather.humidity, weather.pressureHpa);
+  } else {
+    ESP_LOGW(TAG, "%s | BME280: no data", clock);
+  }
 }
 
 // ---------- Periodic tasks ----------
 
-// Read the previous result, then start the next conversion
-void updateTemperature(uint32_t now) {
-  if (now - lastTemperatureMs < Config::temperatureMs) {
-    return;
-  }
-  lastTemperatureMs = now;
-  temperatureC = temperatureSensor.getTempCByIndex(0);
-  temperatureSensor.requestTemperatures();
-}
-
-void logTime(RtcStatus status, const DateTime& t) {
-  if (status == RtcStatus::NoAnswer) {
-    Serial.println("DS1307 does not answer (NACK)");
-  } else if (status == RtcStatus::NotSet) {
-    Serial.println("Clock is not set. Type: YYYY-MM-DD HH:MM:SS and press Enter");
-  } else {
-    Serial.printf("%02u.%02u.%04u %02u:%02u:%02u", t.day, t.month, t.year, t.hour, t.minute, t.second);
-    if (temperatureC != DEVICE_DISCONNECTED_C) {
-      Serial.printf("  %.1f C", temperatureC);
-    }
-    Serial.println();
-  }
-}
-
-// Redraw only when the second or the RTC status has changed
+// Redraw and log when the second, the RTC status or the weather data has changed
 void updateClock(uint32_t now) {
   if (now - lastRtcPollMs < Config::rtcPollMs) {
     return;
@@ -249,13 +358,17 @@ void updateClock(uint32_t now) {
   DateTime t{};
   const RtcStatus status = readTime(t);
   const int second = status == RtcStatus::Ok ? t.second : 0;
-  if (status == shownStatus && second == shownSecond) {
+  if (status == shownStatus && second == shownSecond && !weatherChanged) {
     return;
   }
-  shownStatus = status;
-  shownSecond = second;
+  if (status == RtcStatus::NotSet && status != shownStatus) {
+    Serial.println("Clock is not set. Type: YYYY-MM-DD HH:MM:SS and press Enter");
+  }
+  shownStatus    = status;
+  shownSecond    = second;
+  weatherChanged = false;
   updateDisplay(status, t);
-  logTime(status, t);
+  logScreen(status, t);
 }
 
 void setTimeFromText(const char* text) {
@@ -298,21 +411,23 @@ void handleSerial() {
 
 void setup() {
   Serial.begin(115200);
+  Serial.setDebugOutput(true);  // send ESP_LOGx output to the USB serial port
   const uint32_t waitStart = millis();
   while (!Serial && millis() - waitStart < Config::serialWaitMs) {
     // wait for the monitor so the start-up report is not lost
   }
-  Serial.println("\n=== Module 4.3: I2C clock ===");
+  Serial.println("\n=== Module 4.4: SPI BME280 + I2C clock ===");
 
   Wire.begin(Config::sdaPin, Config::sclPin, Config::i2cHz);
   initDisplay();
   initRtc();
-  initTemperature();
+  setClockFromCompileTimeIfNeeded();
+  initBme();
 }
 
 void loop() {
   const uint32_t now = millis();
   handleSerial();
-  updateTemperature(now);
+  updateBme(now);
   updateClock(now);
 }
